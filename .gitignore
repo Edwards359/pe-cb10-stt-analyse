@@ -1,0 +1,14 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+*.egg-info/
+.idea/
+.vscode/
+*.log
+
+# Сгенерированные материалы сдачи ДЗ (DOCX/PDF)
+homework_pecb10/
