@@ -18,6 +18,8 @@ from telegram import Message, Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+__version__ = "0.2.0"
+
 ASSEMBLYAI_UPLOAD_URL = "https://api.assemblyai.com/v2/upload"
 ASSEMBLYAI_TRANSCRIPT_URL = "https://api.assemblyai.com/v2/transcript"
 MESSAGE_CHUNK_SIZE = 3900
@@ -445,7 +447,8 @@ async def start_handler(update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
 
     await update.message.reply_text(
         "Отправьте видео или mp3-файл.\n"
-        "Я сделаю транскрипт через AssemblyAI и проверю диалог по `prompt.md` через OpenAI."
+        "Я сделаю транскрипт через AssemblyAI и проверю диалог по `prompt.md` через OpenAI.\n\n"
+        f"Версия бота: {__version__}."
     )
 
 
@@ -605,6 +608,7 @@ def main() -> None:
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
     load_dotenv()
+    logging.info("Video audit bot starting, version %s", __version__)
 
     settings = Settings.from_env()
     init_database_with_retry(settings.database_url)

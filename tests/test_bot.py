@@ -13,6 +13,11 @@ if str(_ROOT) not in sys.path:
 import bot  # noqa: E402
 
 
+class TestVersion(unittest.TestCase):
+    def test_bumped_semver(self) -> None:
+        self.assertEqual(bot.__version__, "0.2.0")
+
+
 def _settings_stub() -> bot.Settings:
     return bot.Settings(
         telegram_bot_token="t",
