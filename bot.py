@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -26,6 +27,15 @@ DB_CONNECTION_RETRY_DELAY_SECONDS = 2
 
 class AssemblyAIError(RuntimeError):
     """Raised when AssemblyAI returns an error state."""
+
+
+@dataclass
+class TranscriptionResult:
+    """Результат транскрибации AssemblyAI (текст + сегменты для аудита)."""
+
+    text: str
+    utterances: list[dict]
+    audio_duration_sec: Optional[int]
 
 
 @dataclass
@@ -119,6 +129,78 @@ def init_database_with_retry(database_url: str) -> None:
     raise RuntimeError("Could not initialize Postgres schema after multiple attempts.")
 
 
+def _format_timecode(total_seconds: float) -> str:
+    if total_seconds < 0:
+        total_seconds = 0.0
+    whole = int(round(total_seconds))
+    h, rem = divmod(whole, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h:d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def _build_speech_diagnostics(utterances: list[dict], audio_duration_sec: Optional[int]) -> str:
+    total_ms = 0
+    by_speaker: dict[str, float] = defaultdict(float)
+    for utterance in utterances:
+        start = float(utterance.get("start") or 0)
+        end = float(utterance.get("end") or 0)
+        span = max(0.0, end - start)
+        total_ms += span
+        sp = str(utterance.get("speaker") or "?")
+        by_speaker[sp] += span
+
+    lines: list[str] = ["### Служебная диагностика (авто)"]
+    if audio_duration_sec is not None:
+        lines.append(f"- Длительность записи: {_format_timecode(float(audio_duration_sec))}")
+    if audio_duration_sec and audio_duration_sec > 0 and total_ms > 0:
+        filled = 100.0 * (total_ms / 1000.0) / float(audio_duration_sec)
+        lines.append(f"- Доля времени, занятого обнаруженной речью: ≈{filled:.0f}%")
+
+    if by_speaker and total_ms > 0:
+        parts = []
+        for sp in sorted(by_speaker.keys(), key=lambda x: (len(str(x)), str(x))):
+            pct = 100.0 * (by_speaker[sp] / total_ms)
+            parts.append(f"спикер {sp} ≈{pct:.0f}%")
+        lines.append(
+            "- Доля речи по сегментам (идентификаторы A/B — от AssemblyAI, роли не угадывай): "
+            + "; ".join(parts)
+        )
+    elif not utterances:
+        lines.append("- Сегментация реплик недоступна; ориентир по времени в рекомендациях снижен.")
+
+    lines.append(
+        "- Сегменты ниже: `[U#] MM:SS–MM:SS | спикер | текст`. Ссылайся в ответе как `[U#]` и/или таймкодом."
+    )
+    return "\n".join(lines)
+
+
+def build_transcript_for_audit(result: TranscriptionResult) -> str:
+    """Транскрипт + диагностика для LLM; в БД по-прежнему сохраняем плоский `text`."""
+    diag = _build_speech_diagnostics(result.utterances, result.audio_duration_sec)
+    body_lines: list[str] = [diag, "", "### Текст (с сегментацией)"]
+
+    if not result.utterances:
+        body_lines.append(
+            f"[U1] {_format_timecode(0.0)}–"
+            f"{_format_timecode(float(result.audio_duration_sec or 0))} | ? | {result.text}"
+        )
+        return "\n".join(body_lines)
+
+    for index, utt in enumerate(result.utterances, start=1):
+        s_ms = float(utt.get("start") or 0)
+        e_ms = float(utt.get("end") or 0)
+        speaker = str(utt.get("speaker") or "?")
+        t = (utt.get("text") or "").strip()
+        line = (
+            f"[U{index}] {_format_timecode(s_ms / 1000.0)}–{_format_timecode(e_ms / 1000.0)} "
+            f"| {speaker} | {t}"
+        )
+        body_lines.append(line)
+    return "\n".join(body_lines)
+
+
 def save_audit_result(
     database_url: str,
     chat_id: int,
@@ -199,6 +281,8 @@ def create_assemblyai_transcript(upload_url: str, api_key: str) -> str:
         "audio_url": upload_url,
         # speech_model устарел; без speech_models API отвечает 400 Bad Request
         "speech_models": ["universal-3-pro", "universal-2"],
+        "speaker_labels": True,
+        "speakers_expected": 2,
     }
     response = requests.post(
         ASSEMBLYAI_TRANSCRIPT_URL,
@@ -214,7 +298,9 @@ def create_assemblyai_transcript(upload_url: str, api_key: str) -> str:
     return transcript_id
 
 
-def poll_assemblyai_transcript(transcript_id: str, api_key: str, timeout_seconds: int = 3600) -> str:
+def poll_assemblyai_transcript(
+    transcript_id: str, api_key: str, timeout_seconds: int = 3600
+) -> TranscriptionResult:
     headers = {"authorization": api_key}
     deadline = time.monotonic() + timeout_seconds
     endpoint = f"{ASSEMBLYAI_TRANSCRIPT_URL}/{transcript_id}"
@@ -229,7 +315,17 @@ def poll_assemblyai_transcript(transcript_id: str, api_key: str, timeout_seconds
             text = (payload.get("text") or "").strip()
             if not text:
                 raise AssemblyAIError("AssemblyAI returned empty transcript.")
-            return text
+            utterances = payload.get("utterances")
+            if not isinstance(utterances, list):
+                utterances = []
+            raw_duration = payload.get("audio_duration")
+            audio_sec: Optional[int] = None
+            if raw_duration is not None:
+                try:
+                    audio_sec = int(raw_duration)
+                except (TypeError, ValueError):
+                    audio_sec = None
+            return TranscriptionResult(text=text, utterances=utterances, audio_duration_sec=audio_sec)
 
         if status == "error":
             raise AssemblyAIError(payload.get("error") or "Unknown AssemblyAI error.")
@@ -239,13 +335,13 @@ def poll_assemblyai_transcript(transcript_id: str, api_key: str, timeout_seconds
     raise TimeoutError("Timed out while waiting for AssemblyAI transcription.")
 
 
-def transcribe_video(file_path: Path, api_key: str) -> str:
+def transcribe_video(file_path: Path, api_key: str) -> TranscriptionResult:
     upload_url = upload_to_assemblyai(file_path=file_path, api_key=api_key)
     transcript_id = create_assemblyai_transcript(upload_url=upload_url, api_key=api_key)
     return poll_assemblyai_transcript(transcript_id=transcript_id, api_key=api_key)
 
 
-def analyze_with_openai(transcript: str, audit_prompt: str, settings: Settings) -> str:
+def analyze_with_openai(audit_transcript_block: str, audit_prompt: str, settings: Settings) -> str:
     client = OpenAI(api_key=settings.openai_api_key)
 
     response = client.chat.completions.create(
@@ -263,9 +359,9 @@ def analyze_with_openai(transcript: str, audit_prompt: str, settings: Settings) 
                 "role": "user",
                 "content": (
                     f"{audit_prompt}\n\n"
-                    "Ниже транскрипт для аудита.\n"
+                    "Ниже транскрипт для аудита (с диагностикой и сегментами [U#]).\n"
                     "<transcript>\n"
-                    f"{transcript}\n"
+                    f"{audit_transcript_block}\n"
                     "</transcript>"
                 ),
             },
@@ -393,10 +489,14 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await telegram_file.download_to_drive(custom_path=str(local_path))
 
             await progress_message.edit_text("Файл скачан. Транскрибирую через AssemblyAI...")
-            transcript = await asyncio.to_thread(transcribe_video, local_path, settings.assemblyai_api_key)
+            tx_result: TranscriptionResult = await asyncio.to_thread(
+                transcribe_video, local_path, settings.assemblyai_api_key
+            )
+            transcript = tx_result.text
+            audit_transcript = build_transcript_for_audit(tx_result)
 
         await progress_message.edit_text("Транскрипт готов. Анализирую через OpenAI...")
-        analysis = await asyncio.to_thread(analyze_with_openai, transcript, audit_prompt, settings)
+        analysis = await asyncio.to_thread(analyze_with_openai, audit_transcript, audit_prompt, settings)
 
         try:
             await asyncio.to_thread(
